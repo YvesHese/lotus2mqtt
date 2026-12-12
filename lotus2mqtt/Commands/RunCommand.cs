@@ -1,4 +1,4 @@
-﻿﻿using System.Globalization;
+﻿using System.Globalization;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using CommandLine;
@@ -15,11 +15,15 @@ public class RunCommand : BaseCommand
     [Option('i', "interval", Default = 10, HelpText = "polling interval")]
     public int Intervall { get; set; }
 
+    [Option('x', "experimental", Default = false, HelpText = "accept raw telematics commands on lotus/<vin>/cmd/raw")]
+    public bool Experimental { get; set; }
+
     // Calls to the Lotus cloud are made one at a time: the poll loop and the
     // MQTT commands share one HttpClient whose token header can change.
     private readonly SemaphoreSlim _api = new(1, 1);
     private string[] _cars = [];
     private IMqttClient? _mqtt;
+    private string _userId = "";
 
     public async Task<int> RunAsync(CancellationToken cancellationToken)
     {
@@ -45,6 +49,7 @@ public class RunCommand : BaseCommand
             return -3;
         }
         string userId = Config.Account.UserId;
+        _userId = userId;
 
         _cars = await GetCarsAsync(cancellationToken);
         foreach (var car in _cars)
@@ -200,14 +205,18 @@ public class RunCommand : BaseCommand
     // lotus/<vin>/cmd/steering_wheel_heat   ON | OFF
     // lotus/<vin>/cmd/seat_heat_driver      0 | 1 | 2 | 3
     // lotus/<vin>/cmd/seat_heat_passenger   0 | 1 | 2 | 3
-    // lotus/<vin>/cmd/climate               OFF | ON | 16-28 (target temperature, runs 40 minutes)
+    // lotus/<vin>/cmd/climate               OFF | ON | 16-28 (target temperature)
     // lotus/<vin>/cmd/raw                   full JSON body for remote-control/vehicle/telematics
-    //                                       (timestamp, timeStamp and userId are filled in when missing)
+    //                                       (timestamp, timeStamp and userId are filled in when missing);
+    //                                       only with --experimental, because it can send anything
     //
     // The cloud's answer goes to lotus/<vin>/cmd_result. "success" there only means the
     // cloud accepted the request; whether the car acted shows in the status fields
-    // (steerWhlHeatingSts, drvHeatSts, passHeatingSts) on the next polls.
+    // (steerWhlHeatingSts, drvHeatSts, passHeatingSts), which are published again
+    // 20 and 60 seconds after a command.
     // Retained messages are ignored, so a command can never fire again after a restart.
+    // No command is sent while the car is in use: the engine state is read first and
+    // must be engine_off. A remote command does reach a car that is being driven.
 
     private async Task OnMessageAsync(string topic, string payload, CancellationToken cancellationToken)
     {
@@ -227,13 +236,17 @@ public class RunCommand : BaseCommand
             ["payload"] = payload,
             ["time"] = DateTimeOffset.Now.ToString("o", CultureInfo.InvariantCulture),
         };
+        var sent = false;
         try
         {
-            var body = BuildCommand(name, payload);
+            var rawRefused = name == "raw" && !Experimental;
+            var body = rawRefused ? null : BuildCommand(name, payload);
             if (body is null)
             {
                 result["success"] = false;
-                result["message"] = "unknown command or payload";
+                result["message"] = rawRefused
+                    ? "raw commands are disabled - start with --experimental"
+                    : "unknown command or payload";
             }
             else
             {
@@ -241,10 +254,22 @@ public class RunCommand : BaseCommand
                 try
                 {
                     await TrySelectVehicleAsync(vin, cancellationToken);
-                    JsonNode? data = null;
-                    await CallWithRecoveryAsync(vin, async () => data = await SendWithRetryAsync(vin, body, cancellationToken), cancellationToken);
-                    result["success"] = true;
-                    result["data"] = data?.DeepClone();
+                    string? engine = null;
+                    await CallWithRecoveryAsync(vin, async () => engine = await GetEngineStatusAsync(vin, cancellationToken), cancellationToken);
+                    if (engine != "engine_off")
+                    {
+                        result["success"] = false;
+                        result["code"] = "in_use";
+                        result["message"] = $"vehicle is not parked with the engine off ({engine ?? "unknown"}) - command not sent";
+                    }
+                    else
+                    {
+                        JsonNode? data = null;
+                        await CallWithRecoveryAsync(vin, async () => data = await SendWithRetryAsync(vin, body, cancellationToken), cancellationToken);
+                        result["success"] = true;
+                        result["data"] = data?.DeepClone();
+                        sent = true;
+                    }
                 }
                 finally
                 {
@@ -275,6 +300,42 @@ public class RunCommand : BaseCommand
                 .Build();
             await _mqtt.PublishAsync(answer, cancellationToken);
         }
+
+        if (sent)
+        {
+            // Show the effect soon, not only at the next regular poll.
+            foreach (var delay in new[] { 20, 40 })
+            {
+                await Task.Delay(TimeSpan.FromSeconds(delay), cancellationToken);
+                await PollNowAsync(vin, cancellationToken);
+            }
+        }
+    }
+
+    private async Task<string?> GetEngineStatusAsync(string vin, CancellationToken cancellationToken)
+    {
+        var status = await EcloudClient.GetVehicleStatusAsync(vin, _userId, cancellationToken);
+        var basic = status.VehicleStatus?["basicVehicleStatus"] as JsonObject;
+        return basic?["engineStatus"] is JsonValue value && value.TryGetValue<string>(out var text) ? text : null;
+    }
+
+    private async Task PollNowAsync(string vin, CancellationToken cancellationToken)
+    {
+        var mqtt = _mqtt;
+        if (mqtt is null) return;
+        await _api.WaitAsync(cancellationToken);
+        try
+        {
+            await CallWithRecoveryAsync(vin, () => PublishStatusAsync(vin, _userId, mqtt, cancellationToken), cancellationToken);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            Log.LogError(ex, "extra status poll failed");
+        }
+        finally
+        {
+            _api.Release();
+        }
     }
 
     /// <summary>
@@ -304,9 +365,10 @@ public class RunCommand : BaseCommand
         if (!body.ContainsKey("userId")) body["userId"] = Config.Account.UserId;
     }
 
-    // Run time in minutes. The Lotus app offers up to 40 minutes for climate, seat and
-    // steering wheel; a longer value fell back to about 15 minutes in a test.
-    private const int RunMinutes = 40;
+    // operationScheduling.duration of a start command. On an Eletre 90 ran for about
+    // 15 minutes, so the unit looks like 10 seconds; 240 is then the 40 minutes the
+    // Lotus app itself offers for climate, seat and steering wheel.
+    private const int RunDuration = 240;
 
     private static JsonObject? BuildCommand(string name, string payload)
     {
@@ -319,7 +381,7 @@ public class RunCommand : BaseCommand
                 var on = payload.Equals("ON", StringComparison.OrdinalIgnoreCase) || payload == "1";
                 var off = payload.Equals("OFF", StringComparison.OrdinalIgnoreCase) || payload == "0";
                 if (!on && !off) return null;
-                return Rce2(on ? "start" : "stop", on ? 48 : 0, ("rce.heat", "steering_wheel"));
+                return Rce2(on ? "start" : "stop", on ? RunDuration : 0, ("rce.heat", "steering_wheel"));
             }
             case "climate":
             {
@@ -336,14 +398,14 @@ public class RunCommand : BaseCommand
                 }
                 if (temp < 16 || temp > 28) return null;
                 temp = Math.Round(temp * 2) / 2;
-                return Rce2("start", RunMinutes, ("rce.conditioner", "1"), ("rce.temp", temp.ToString("0.0", CultureInfo.InvariantCulture)));
+                return Rce2("start", RunDuration, ("rce.conditioner", "1"), ("rce.temp", temp.ToString("0.0", CultureInfo.InvariantCulture)));
             }
             case "seat_heat_driver":
             case "seat_heat_passenger":
             {
                 if (!int.TryParse(payload, out var level) || level < 0 || level > 3) return null;
                 var seat = name == "seat_heat_driver" ? "front-left" : "front-right";
-                return Rce2(level > 0 ? "start" : "stop", RunMinutes, ("rce.level", level.ToString(CultureInfo.InvariantCulture)), ("rce.heat", seat));
+                return Rce2(level > 0 ? "start" : "stop", RunDuration, ("rce.level", level.ToString(CultureInfo.InvariantCulture)), ("rce.heat", seat));
             }
             default:
                 return null;
