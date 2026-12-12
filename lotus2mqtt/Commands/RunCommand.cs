@@ -200,6 +200,7 @@ public class RunCommand : BaseCommand
     // lotus/<vin>/cmd/steering_wheel_heat   ON | OFF
     // lotus/<vin>/cmd/seat_heat_driver      0 | 1 | 2 | 3
     // lotus/<vin>/cmd/seat_heat_passenger   0 | 1 | 2 | 3
+    // lotus/<vin>/cmd/climate               OFF | ON | 16-28 (target temperature, runs 15 minutes)
     // lotus/<vin>/cmd/raw                   full JSON body for remote-control/vehicle/telematics
     //                                       (timestamp, timeStamp and userId are filled in when missing)
     //
@@ -315,6 +316,23 @@ public class RunCommand : BaseCommand
                 var off = payload.Equals("OFF", StringComparison.OrdinalIgnoreCase) || payload == "0";
                 if (!on && !off) return null;
                 return Rce2(on ? "start" : "stop", on ? 48 : 0, ("rce.heat", "steering_wheel"));
+            }
+            case "climate":
+            {
+                // OFF, or a target temperature (16-28 degrees C, ON = 22).
+                if (payload.Equals("OFF", StringComparison.OrdinalIgnoreCase) || payload == "0")
+                {
+                    return Rce2("stop", 0, ("rce.conditioner", "1"), ("rce.temp", "22.0"));
+                }
+                var temp = 22.0;
+                if (!payload.Equals("ON", StringComparison.OrdinalIgnoreCase)
+                    && !double.TryParse(payload.Replace(',', '.'), NumberStyles.Float, CultureInfo.InvariantCulture, out temp))
+                {
+                    return null;
+                }
+                if (temp < 16 || temp > 28) return null;
+                temp = Math.Round(temp * 2) / 2;
+                return Rce2("start", 15, ("rce.conditioner", "1"), ("rce.temp", temp.ToString("0.0", CultureInfo.InvariantCulture)));
             }
             case "seat_heat_driver":
             case "seat_heat_passenger":
