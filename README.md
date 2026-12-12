@@ -63,7 +63,7 @@ Commands are sent over MQTT (retained messages are ignored):
 | `lotus/<vin>/cmd/steering_wheel_heat` | `ON` / `OFF` |
 | `lotus/<vin>/cmd/seat_heat_driver` | `0`-`3` |
 | `lotus/<vin>/cmd/seat_heat_passenger` | `0`-`3` |
-| `lotus/<vin>/cmd/climate` | `OFF`, `ON` (22 °C) or a temperature 16-28; runs 15 minutes |
+| `lotus/<vin>/cmd/climate` | `OFF`, `ON` (22 °C) or a temperature 16-28; runs 40 minutes (seat heating too) |
 | `lotus/<vin>/cmd/raw` | full JSON body for `PUT remote-control/vehicle/telematics/<vin>` |
 
 The cloud's answer is published to `lotus/<vin>/cmd_result`. A successful answer only means the
