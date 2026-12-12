@@ -1,4 +1,5 @@
-﻿using System.Globalization;
+﻿using System.Collections.Concurrent;
+using System.Globalization;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using CommandLine;
@@ -24,6 +25,13 @@ public class RunCommand : BaseCommand
     private string[] _cars = [];
     private IMqttClient? _mqtt;
     private string _userId = "";
+
+    // Commands go to the car one at a time, with a pause in between.
+    private static readonly TimeSpan CommandGap = TimeSpan.FromSeconds(15);
+    private readonly SemaphoreSlim _commands = new(1, 1);
+    private DateTimeOffset _lastCommand = DateTimeOffset.MinValue;
+    private readonly ConcurrentDictionary<string, long> _latest = new();
+    private long _commandNumber;
 
     public async Task<int> RunAsync(CancellationToken cancellationToken)
     {
@@ -70,7 +78,7 @@ public class RunCommand : BaseCommand
                     await _api.WaitAsync(cancellationToken);
                     try
                     {
-                        await CallWithRecoveryAsync(car, () => PublishStatusAsync(car, userId, mqtt, cancellationToken), cancellationToken);
+                        await CallWithRecoveryAsync(car, async () => { await PublishStatusAsync(car, userId, mqtt, cancellationToken); }, cancellationToken);
                         failures = 0;
                     }
                     catch (Exception ex) when (ex is not OperationCanceledException)
@@ -141,7 +149,7 @@ public class RunCommand : BaseCommand
         }
     }
 
-    private async Task PublishStatusAsync(string vin, string userId, IMqttClient mqtt, CancellationToken cancellationToken)
+    private async Task<JsonObject?> PublishStatusAsync(string vin, string userId, IMqttClient mqtt, CancellationToken cancellationToken)
     {
         var status = await EcloudClient.GetVehicleStatusAsync(vin, userId, cancellationToken);
         await PublishAsync(mqtt, $"lotus/{vin}", status.VehicleStatus, cancellationToken);
@@ -157,6 +165,7 @@ public class RunCommand : BaseCommand
             .WithPayload(soc.SocTime)
             .Build();
         await mqtt.PublishAsync(message, cancellationToken);
+        return status.VehicleStatus;
     }
 
     private async Task PublishAsync(IMqttClient mqtt, string topic, JsonNode? node, CancellationToken cancellationToken)
@@ -212,11 +221,14 @@ public class RunCommand : BaseCommand
     //
     // The cloud's answer goes to lotus/<vin>/cmd_result. "success" there only means the
     // cloud accepted the request; whether the car acted shows in the status fields
-    // (steerWhlHeatingSts, drvHeatSts, passHeatingSts), which are published again
-    // 20 and 60 seconds after a command.
+    // (preClimateActive, steerWhlHeatingSts, drvHeatSts, passHeatingSts), which are
+    // published again 20, 50 and 90 seconds after a command.
     // Retained messages are ignored, so a command can never fire again after a restart.
     // No command is sent while the car is in use: the engine state is read first and
     // must be engine_off. A remote command does reach a car that is being driven.
+    // Commands are sent one at a time, 15 seconds apart. A car that was asleep can lose
+    // the command that woke it up: when the status still shows the old state after
+    // 90 seconds, the command is sent once more (cmd_result then carries "again").
 
     private async Task OnMessageAsync(string topic, string payload, CancellationToken cancellationToken)
     {
@@ -230,13 +242,43 @@ public class RunCommand : BaseCommand
             return;
         }
 
+        // A newer command on the same topic takes away this one's second try.
+        var number = Interlocked.Increment(ref _commandNumber);
+        _latest[topic] = number;
+
+        var expected = ExpectedStatus(name, payload);
+        var (sent, before) = await ExecuteAsync(vin, name, payload, expected?.Field, false, cancellationToken);
+        if (!sent) return;
+
+        var seen = await WatchAsync(vin, expected, cancellationToken);
+        if (expected is null || seen == expected.Value.State) return;
+
+        // Send it once more only when the status still shows exactly what it showed
+        // before the command: then the car did nothing. A different value means
+        // somebody else is operating the car, and that is left alone.
+        if (before is null || seen != before) return;
+        if (!_latest.TryGetValue(topic, out var latest) || latest != number) return;
+        Log.LogWarning("command {Name} {Payload} does not show in the status - sending it once more", name, payload);
+        (sent, _) = await ExecuteAsync(vin, name, payload, expected.Value.Field, true, cancellationToken);
+        if (sent) await WatchAsync(vin, expected, cancellationToken);
+    }
+
+    /// <summary>
+    /// Sends one command and publishes the answer to cmd_result. Returns whether the
+    /// cloud accepted it, and what the status field named in <paramref name="field"/>
+    /// showed just before.
+    /// </summary>
+    private async Task<(bool Sent, string? Before)> ExecuteAsync(string vin, string name, string payload, string? field, bool again, CancellationToken cancellationToken)
+    {
         var result = new JsonObject
         {
             ["command"] = name,
             ["payload"] = payload,
             ["time"] = DateTimeOffset.Now.ToString("o", CultureInfo.InvariantCulture),
         };
+        if (again) result["again"] = true;
         var sent = false;
+        string? before = null;
         try
         {
             var rawRefused = name == "raw" && !Experimental;
@@ -250,30 +292,44 @@ public class RunCommand : BaseCommand
             }
             else
             {
-                await _api.WaitAsync(cancellationToken);
+                await _commands.WaitAsync(cancellationToken);
                 try
                 {
-                    await TrySelectVehicleAsync(vin, cancellationToken);
-                    string? engine = null;
-                    await CallWithRecoveryAsync(vin, async () => engine = await GetEngineStatusAsync(vin, cancellationToken), cancellationToken);
-                    if (engine != "engine_off")
+                    var pause = _lastCommand + CommandGap - DateTimeOffset.UtcNow;
+                    if (pause > TimeSpan.Zero) await Task.Delay(pause, cancellationToken);
+
+                    await _api.WaitAsync(cancellationToken);
+                    try
                     {
-                        result["success"] = false;
-                        result["code"] = "in_use";
-                        result["message"] = $"vehicle is not parked with the engine off ({engine ?? "unknown"}) - command not sent";
+                        await TrySelectVehicleAsync(vin, cancellationToken);
+                        JsonObject? status = null;
+                        await CallWithRecoveryAsync(vin, async () => status = await GetStatusAsync(vin, cancellationToken), cancellationToken);
+                        var engine = EngineStatus(status);
+                        if (field is not null) before = ClimateField(status, field);
+                        if (engine != "engine_off")
+                        {
+                            result["success"] = false;
+                            result["code"] = "in_use";
+                            result["message"] = "vehicle is not parked with the engine off (" + (engine ?? "unknown") + ") - command not sent";
+                        }
+                        else
+                        {
+                            JsonNode? data = null;
+                            await CallWithRecoveryAsync(vin, async () => data = await SendWithRetryAsync(vin, body, cancellationToken), cancellationToken);
+                            _lastCommand = DateTimeOffset.UtcNow;
+                            result["success"] = true;
+                            result["data"] = data?.DeepClone();
+                            sent = true;
+                        }
                     }
-                    else
+                    finally
                     {
-                        JsonNode? data = null;
-                        await CallWithRecoveryAsync(vin, async () => data = await SendWithRetryAsync(vin, body, cancellationToken), cancellationToken);
-                        result["success"] = true;
-                        result["data"] = data?.DeepClone();
-                        sent = true;
+                        _api.Release();
                     }
                 }
                 finally
                 {
-                    _api.Release();
+                    _commands.Release();
                 }
                 result["request"] = body.DeepClone();
             }
@@ -300,33 +356,85 @@ public class RunCommand : BaseCommand
                 .Build();
             await _mqtt.PublishAsync(answer, cancellationToken);
         }
+        return (sent, before);
+    }
 
-        if (sent)
+    /// <summary>
+    /// Publishes the status again 20, 50 and 90 seconds after a command, so its effect
+    /// shows soon. Returns the last value seen for the expected field and stops as soon
+    /// as that is the expected one.
+    /// </summary>
+    private async Task<string?> WatchAsync(string vin, (string Field, string State)? expected, CancellationToken cancellationToken)
+    {
+        string? seen = null;
+        foreach (var delay in new[] { 20, 30, 40 })
         {
-            // Show the effect soon, not only at the next regular poll.
-            foreach (var delay in new[] { 20, 40 })
+            await Task.Delay(TimeSpan.FromSeconds(delay), cancellationToken);
+            var status = await PollNowAsync(vin, cancellationToken);
+            if (expected is null) continue;
+            seen = ClimateField(status, expected.Value.Field) ?? seen;
+            if (seen == expected.Value.State) break;
+        }
+        return seen;
+    }
+
+    // The status field that shows a command was carried out, and the value it then has.
+    // Null when the status has no field for it.
+    private static (string Field, string State)? ExpectedStatus(string name, string payload)
+    {
+        switch (name)
+        {
+            case "steering_wheel_heat":
             {
-                await Task.Delay(TimeSpan.FromSeconds(delay), cancellationToken);
-                await PollNowAsync(vin, cancellationToken);
+                var on = payload.Equals("ON", StringComparison.OrdinalIgnoreCase) || payload == "1";
+                var off = payload.Equals("OFF", StringComparison.OrdinalIgnoreCase) || payload == "0";
+                if (!on && !off) return null;
+                return ("steerWhlHeatingSts", on ? "1" : "2");
             }
+            case "seat_heat_driver":
+            case "seat_heat_passenger":
+            {
+                if (!int.TryParse(payload, out var level) || level < 0 || level > 3) return null;
+                return (name == "seat_heat_driver" ? "drvHeatSts" : "passHeatingSts", level.ToString(CultureInfo.InvariantCulture));
+            }
+            case "climate":
+            {
+                var off = payload.Equals("OFF", StringComparison.OrdinalIgnoreCase) || payload == "0";
+                return ("preClimateActive", off ? "false" : "true");
+            }
+            default:
+                return null;
         }
     }
 
-    private async Task<string?> GetEngineStatusAsync(string vin, CancellationToken cancellationToken)
+    private async Task<JsonObject?> GetStatusAsync(string vin, CancellationToken cancellationToken)
     {
         var status = await EcloudClient.GetVehicleStatusAsync(vin, _userId, cancellationToken);
-        var basic = status.VehicleStatus?["basicVehicleStatus"] as JsonObject;
-        return basic?["engineStatus"] is JsonValue value && value.TryGetValue<string>(out var text) ? text : null;
+        return status.VehicleStatus;
     }
 
-    private async Task PollNowAsync(string vin, CancellationToken cancellationToken)
+    private static string? EngineStatus(JsonObject? status)
+    {
+        var basic = status?["basicVehicleStatus"] as JsonObject;
+        return basic?["engineStatus"]?.ToString();
+    }
+
+    private static string? ClimateField(JsonObject? status, string field)
+    {
+        var additional = status?["additionalVehicleStatus"] as JsonObject;
+        var climate = additional?["climateStatus"] as JsonObject;
+        return climate?[field]?.ToString();
+    }
+
+    private async Task<JsonObject?> PollNowAsync(string vin, CancellationToken cancellationToken)
     {
         var mqtt = _mqtt;
-        if (mqtt is null) return;
+        if (mqtt is null) return null;
+        JsonObject? status = null;
         await _api.WaitAsync(cancellationToken);
         try
         {
-            await CallWithRecoveryAsync(vin, () => PublishStatusAsync(vin, _userId, mqtt, cancellationToken), cancellationToken);
+            await CallWithRecoveryAsync(vin, async () => status = await PublishStatusAsync(vin, _userId, mqtt, cancellationToken), cancellationToken);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
@@ -336,24 +444,26 @@ public class RunCommand : BaseCommand
         {
             _api.Release();
         }
+        return status;
     }
 
     /// <summary>
-    /// The car takes one command at a time; code 8070 means the previous one is
-    /// still running, so wait and try once more.
+    /// Code 8070 means the car is still busy with the previous command: wait and
+    /// try again, for half a minute at most.
     /// </summary>
     private async Task<JsonNode?> SendWithRetryAsync(string vin, JsonObject body, CancellationToken cancellationToken)
     {
-        Stamp(body);
-        try
+        for (var attempt = 1; ; attempt++)
         {
-            return await EcloudClient.SendTelematicsAsync(vin, body, cancellationToken);
-        }
-        catch (EcloudHttpException ex) when (ex.Response?.Code == "8070")
-        {
-            await Task.Delay(TimeSpan.FromSeconds(5), cancellationToken);
             Stamp(body);
-            return await EcloudClient.SendTelematicsAsync(vin, body, cancellationToken);
+            try
+            {
+                return await EcloudClient.SendTelematicsAsync(vin, body, cancellationToken);
+            }
+            catch (EcloudHttpException ex) when (ex.Response?.Code == "8070" && attempt < 6)
+            {
+                await Task.Delay(TimeSpan.FromSeconds(5), cancellationToken);
+            }
         }
     }
 
@@ -365,8 +475,8 @@ public class RunCommand : BaseCommand
         if (!body.ContainsKey("userId")) body["userId"] = Config.Account.UserId;
     }
 
-    // operationScheduling.duration of a start command. On an Eletre 90 ran for about
-    // 15 minutes, so the unit looks like 10 seconds; 240 is then the 40 minutes the
+    // operationScheduling.duration of a start command, in units of 10 seconds: on an
+    // Eletre 36 ran for about 6 minutes and 90 for about 15. 240 is the 40 minutes the
     // Lotus app itself offers for climate, seat and steering wheel.
     private const int RunDuration = 240;
 
