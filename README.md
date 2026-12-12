@@ -63,11 +63,13 @@ Commands are sent over MQTT (retained messages are ignored):
 | `lotus/<vin>/cmd/steering_wheel_heat` | `ON` / `OFF` |
 | `lotus/<vin>/cmd/seat_heat_driver` | `0`-`3` |
 | `lotus/<vin>/cmd/seat_heat_passenger` | `0`-`3` |
+| `lotus/<vin>/cmd/climate` | `OFF`, `ON` (22 °C) or a temperature 16-28; runs 15 minutes |
 | `lotus/<vin>/cmd/raw` | full JSON body for `PUT remote-control/vehicle/telematics/<vin>` |
 
 The cloud's answer is published to `lotus/<vin>/cmd_result`. A successful answer only means the
-request was accepted; check `climateStatus/steerWhlHeatingSts` (1 on, 2 off), `drvHeatSts` and
-`passHeatingSts` on the next polls to see whether the car acted. Remote climate functions need
+request was accepted; check `climateStatus/preClimateActive`, `drvHeatSts` and `passHeatingSts`
+on the next polls to see whether the car acted. Tested on a Lotus Eletre: climate and seat heating
+work; the steering wheel command (`rce.heat` = `steering_wheel`) is accepted but does nothing yet. Remote climate functions need
 Lotus Connect Prestige.
 
 Also in this fork: a failed poll no longer stops the program, an expired access token is renewed,
