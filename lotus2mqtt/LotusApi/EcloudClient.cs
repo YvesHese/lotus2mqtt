@@ -2,6 +2,8 @@
 using System.Net.Http.Json;
 using System.Net.Security;
 using System.Security.Cryptography.X509Certificates;
+using System.Text;
+using System.Text.Json.Nodes;
 
 namespace lotus2mqtt.LotusApi;
 
@@ -88,6 +90,32 @@ public class EcloudClient
     {
         var response = await _client.GetAsync($"remote-control/vehicle/status/soc/{vin}?setting=charging", cancellationToken);
         return await GetResponseAsync<VehicleStatusSocResponse>(response, cancellationToken);
+    }
+
+    public async Task SelectVehicleAsync(string vin, string sessionToken, CancellationToken cancellationToken)
+    {
+        var body = new JsonObject
+        {
+            ["vin"] = vin,
+            ["sessionToken"] = sessionToken,
+            ["language"] = "",
+        };
+        using var content = new StringContent(body.ToJsonString(), Encoding.UTF8, "application/json");
+        var response = await _client.PostAsync("device-platform/user/session/update", content, cancellationToken);
+        await CheckResponseAsync(response, cancellationToken);
+    }
+
+    public async Task<JsonNode?> SendTelematicsAsync(string vin, JsonObject body, CancellationToken cancellationToken)
+    {
+        using var content = new StringContent(body.ToJsonString(), Encoding.UTF8, "application/json");
+        var response = await _client.PutAsync($"remote-control/vehicle/telematics/{vin}", content, cancellationToken);
+        response.EnsureSuccessStatusCode();
+        var result = await response.Content.ReadFromJsonAsync<EcloudResponse<JsonNode>>(cancellationToken);
+        if (result?.Success != true)
+        {
+            throw new EcloudHttpException(result);
+        }
+        return result.Data;
     }
 
     public async Task GetVehicleState(string vin, string userId, CancellationToken cancellationToken)
