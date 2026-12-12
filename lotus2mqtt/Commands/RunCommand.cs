@@ -200,7 +200,7 @@ public class RunCommand : BaseCommand
     // lotus/<vin>/cmd/steering_wheel_heat   ON | OFF
     // lotus/<vin>/cmd/seat_heat_driver      0 | 1 | 2 | 3
     // lotus/<vin>/cmd/seat_heat_passenger   0 | 1 | 2 | 3
-    // lotus/<vin>/cmd/climate               OFF | ON | 16-28 (target temperature, runs 15 minutes)
+    // lotus/<vin>/cmd/climate               OFF | ON | 16-28 (target temperature, runs 40 minutes)
     // lotus/<vin>/cmd/raw                   full JSON body for remote-control/vehicle/telematics
     //                                       (timestamp, timeStamp and userId are filled in when missing)
     //
@@ -304,6 +304,10 @@ public class RunCommand : BaseCommand
         if (!body.ContainsKey("userId")) body["userId"] = Config.Account.UserId;
     }
 
+    // Run time in minutes. The Lotus app offers up to 40 minutes for climate, seat and
+    // steering wheel; a longer value fell back to about 15 minutes in a test.
+    private const int RunMinutes = 40;
+
     private static JsonObject? BuildCommand(string name, string payload)
     {
         switch (name)
@@ -332,14 +336,14 @@ public class RunCommand : BaseCommand
                 }
                 if (temp < 16 || temp > 28) return null;
                 temp = Math.Round(temp * 2) / 2;
-                return Rce2("start", 15, ("rce.conditioner", "1"), ("rce.temp", temp.ToString("0.0", CultureInfo.InvariantCulture)));
+                return Rce2("start", RunMinutes, ("rce.conditioner", "1"), ("rce.temp", temp.ToString("0.0", CultureInfo.InvariantCulture)));
             }
             case "seat_heat_driver":
             case "seat_heat_passenger":
             {
                 if (!int.TryParse(payload, out var level) || level < 0 || level > 3) return null;
                 var seat = name == "seat_heat_driver" ? "front-left" : "front-right";
-                return Rce2(level > 0 ? "start" : "stop", 90, ("rce.level", level.ToString(CultureInfo.InvariantCulture)), ("rce.heat", seat));
+                return Rce2(level > 0 ? "start" : "stop", RunMinutes, ("rce.level", level.ToString(CultureInfo.InvariantCulture)), ("rce.heat", seat));
             }
             default:
                 return null;
