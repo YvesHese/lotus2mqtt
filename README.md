@@ -60,17 +60,38 @@ Commands are sent over MQTT (retained messages are ignored):
 
 | Topic | Payload |
 | --- | --- |
-| `lotus/<vin>/cmd/steering_wheel_heat` | `ON` / `OFF` |
+| `lotus/<vin>/cmd/climate` | `OFF`, `ON` (22 °C) or a temperature 16-28 |
 | `lotus/<vin>/cmd/seat_heat_driver` | `0`-`3` |
 | `lotus/<vin>/cmd/seat_heat_passenger` | `0`-`3` |
-| `lotus/<vin>/cmd/climate` | `OFF`, `ON` (22 °C) or a temperature 16-28; runs 40 minutes (seat heating too) |
-| `lotus/<vin>/cmd/raw` | full JSON body for `PUT remote-control/vehicle/telematics/<vin>` |
+| `lotus/<vin>/cmd/steering_wheel_heat` | `ON` / `OFF` |
+| `lotus/<vin>/cmd/raw` | full JSON body for `PUT remote-control/vehicle/telematics/<vin>`; only when started with `--experimental`, because it can send any command |
 
 The cloud's answer is published to `lotus/<vin>/cmd_result`. A successful answer only means the
-request was accepted; check `climateStatus/preClimateActive`, `drvHeatSts` and `passHeatingSts`
-on the next polls to see whether the car acted. Tested on a Lotus Eletre: climate and seat heating
-work; the steering wheel command (`rce.heat` = `steering_wheel`) is accepted but does nothing yet. Remote climate functions need
-Lotus Connect Prestige.
+request was accepted. The status topics are published again 20, 50 and 90 seconds after a command,
+so these fields under `additionalVehicleStatus/climateStatus` show whether the car acted:
+
+| Field | Meaning |
+| --- | --- |
+| `preClimateActive` | `true` while the remote climate runs |
+| `drvHeatSts`, `passHeatingSts` | seat heating level, `0` is off |
+| `steerWhlHeatingSts` | `1` on, `2` off |
+
+Remote climate functions need Lotus Connect Prestige.
+
+Safety: a remote command also reaches a car that is being driven. Before every command the engine
+state is read, and nothing is sent unless it is `engine_off`; the answer then carries code `in_use`.
+`engineStatus` stays `engine_off` while the remote climate runs, so follow-up commands still work.
+
+Commands are sent one at a time, 15 seconds apart. A car that was asleep can lose the command that
+woke it up: when the status still shows the old state after 90 seconds, the command is sent once
+more and the answer carries `"again": true`.
+
+Start commands run with `operationScheduling.duration` 240. The unit is 10 seconds: on an Eletre 36
+ran for about 6 minutes and 90 for about 15, so 240 is the 40 minutes the Lotus app offers.
+
+Tested on a Lotus Eletre: climate, seat heating and steering wheel heating work. The steering wheel
+takes the command of the shared ECARX SDK, `RCE_2` with `rce.heat` = `steering_wheel` and no
+`rce.level`; with a level added the cloud accepts it and the car does nothing.
 
 Also in this fork: a failed poll no longer stops the program, an expired access token is renewed,
 and "Current vehicle is not in use" is answered by selecting the vehicle again.
