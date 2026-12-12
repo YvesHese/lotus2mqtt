@@ -1,4 +1,4 @@
-# Ziel
+﻿# Ziel
 
 Hier entsteht eine Anwendung um den aktuellen Status eines Lotus Eletre per MQTT zu veröffentlichen (und später vielleicht über MQTT Befehle an das Auto zu senden).
 
@@ -52,3 +52,23 @@ Es gibt einen Docker Container. Die config muss vorher mit `lotus2mqtt configure
 ```bash
 docker run -d --restart=unless-stopped -v ./lotus2mqtt.yml:/config/lotus2mqtt.yml zivillian/lotus2mqtt:main
 ```
+
+
+## Remote commands (fork)
+
+Commands are sent over MQTT (retained messages are ignored):
+
+| Topic | Payload |
+| --- | --- |
+| `lotus/<vin>/cmd/steering_wheel_heat` | `ON` / `OFF` |
+| `lotus/<vin>/cmd/seat_heat_driver` | `0`-`3` |
+| `lotus/<vin>/cmd/seat_heat_passenger` | `0`-`3` |
+| `lotus/<vin>/cmd/raw` | full JSON body for `PUT remote-control/vehicle/telematics/<vin>` |
+
+The cloud's answer is published to `lotus/<vin>/cmd_result`. A successful answer only means the
+request was accepted; check `climateStatus/steerWhlHeatingSts` (1 on, 2 off), `drvHeatSts` and
+`passHeatingSts` on the next polls to see whether the car acted. Remote climate functions need
+Lotus Connect Prestige.
+
+Also in this fork: a failed poll no longer stops the program, an expired access token is renewed,
+and "Current vehicle is not in use" is answered by selecting the vehicle again.
