@@ -108,7 +108,8 @@ takes the command of the shared ECARX SDK, `RCE_2` with `rce.heat` = `steering_w
 Charge limit, charging, battery preheating, flash, horn, lock, windows and trunk use the requests from
 [Nucu1973/ha-lotus2mqtt-addon](https://github.com/Nucu1973/ha-lotus2mqtt-addon) (AGPL-3.0). They were tested on
 an Eletre by [Nucu1973](https://github.com/Nucu1973/lotus-eletre-home-assistant#commands) and, for charging
-start/stop, by [nxt67](https://github.com/nxt67/ha-lotus2mqtt-addon); not yet on the car of this fork.
+start/stop, by [nxt67](https://github.com/nxt67/ha-lotus2mqtt-addon). On the car of this fork flash, horn, lock
+and unlock work; the others are not tested there yet.
 
 Also in this fork: a failed poll no longer stops the program, an expired access token is renewed,
 and "Current vehicle is not in use" is answered by selecting the vehicle again.
