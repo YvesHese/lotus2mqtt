@@ -618,9 +618,23 @@ public class RunCommand : BaseCommand
             if (e.ClientWasConnected)
             {
                 if (cancellationToken.IsCancellationRequested) return;
-                await client.ConnectAsync(client.Options, cancellationToken);
-                // A reconnect starts a clean session, so subscribe again.
-                await client.SubscribeAsync(subscribe, cancellationToken);
+                // Keep trying: a broker that restarts is away for longer than one attempt.
+                while (!cancellationToken.IsCancellationRequested)
+                {
+                    try
+                    {
+                        if (!client.IsConnected) await client.ConnectAsync(client.Options, cancellationToken);
+                        // A reconnect starts a clean session, so subscribe again.
+                        await client.SubscribeAsync(subscribe, cancellationToken);
+                        Log.LogWarning("reconnected to MQTT");
+                        return;
+                    }
+                    catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+                    {
+                        Log.LogWarning("MQTT reconnect failed, trying again in 10 seconds: {Message}", ex.Message);
+                    }
+                    await Task.Delay(TimeSpan.FromSeconds(10), cancellationToken);
+                }
             }
         };
 
