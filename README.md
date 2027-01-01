@@ -64,6 +64,14 @@ Commands are sent over MQTT (retained messages are ignored):
 | `lotus/<vin>/cmd/seat_heat_driver` | `0`-`3` |
 | `lotus/<vin>/cmd/seat_heat_passenger` | `0`-`3` |
 | `lotus/<vin>/cmd/steering_wheel_heat` | `ON` / `OFF` |
+| `lotus/<vin>/cmd/charge_limit` | `50`-`100` (percent) |
+| `lotus/<vin>/cmd/charging` | `START` / `STOP` |
+| `lotus/<vin>/cmd/battery_preheat` | `ON` (the car stops by itself and ignores a remote stop) |
+| `lotus/<vin>/cmd/flash` | `ON` |
+| `lotus/<vin>/cmd/horn` | `ON` |
+| `lotus/<vin>/cmd/lock` | `LOCK` / `UNLOCK`; only with `--allow-access` |
+| `lotus/<vin>/cmd/windows` | `OPEN` / `CLOSE`; only with `--allow-access` |
+| `lotus/<vin>/cmd/trunk` | `OPEN`; only with `--allow-access`. Works only while the car is locked, and the car ignores a remote close |
 | `lotus/<vin>/cmd/raw` | full JSON body for `PUT remote-control/vehicle/telematics/<vin>`; only when started with `--experimental`, because it can send any command |
 
 The cloud's answer is published to `lotus/<vin>/cmd_result`. A successful answer only means the
@@ -84,7 +92,11 @@ state is read, and nothing is sent unless it is `engine_off`; the answer then ca
 
 Commands are sent one at a time, 15 seconds apart. A car that was asleep can lose the command that
 woke it up: when the status still shows the old state after 90 seconds, the command is sent once
-more and the answer carries `"again": true`.
+more and the answer carries `"again": true`. Only climate, seat and steering wheel heating are sent
+again; the other commands never go out twice by themselves.
+
+Lock, windows and trunk are off unless the program is started with `--allow-access`, because anyone who
+can publish to the MQTT broker can then open the car.
 
 Start commands run with `operationScheduling.duration` 240. The unit is 10 seconds: on an Eletre 36
 ran for about 6 minutes and 90 for about 15, so 240 is the 40 minutes the Lotus app offers.
@@ -92,6 +104,11 @@ ran for about 6 minutes and 90 for about 15, so 240 is the 40 minutes the Lotus 
 Tested on a Lotus Eletre: climate, seat heating and steering wheel heating work. The steering wheel
 takes the command of the shared ECARX SDK, `RCE_2` with `rce.heat` = `steering_wheel` and no
 `rce.level`; with a level added the cloud accepts it and the car does nothing.
+
+Charge limit, charging, battery preheating, flash, horn, lock, windows and trunk use the requests from
+[Nucu1973/ha-lotus2mqtt-addon](https://github.com/Nucu1973/ha-lotus2mqtt-addon) (AGPL-3.0). They were tested on
+an Eletre by [Nucu1973](https://github.com/Nucu1973/lotus-eletre-home-assistant#commands) and, for charging
+start/stop, by [nxt67](https://github.com/nxt67/ha-lotus2mqtt-addon); not yet on the car of this fork.
 
 Also in this fork: a failed poll no longer stops the program, an expired access token is renewed,
 and "Current vehicle is not in use" is answered by selecting the vehicle again.

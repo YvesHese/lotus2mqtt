@@ -19,6 +19,9 @@ public class RunCommand : BaseCommand
     [Option('x', "experimental", Default = false, HelpText = "accept raw telematics commands on lotus/<vin>/cmd/raw")]
     public bool Experimental { get; set; }
 
+    [Option('a', "allow-access", Default = false, HelpText = "accept commands that open the car: lock, windows and trunk")]
+    public bool AllowAccess { get; set; }
+
     // Calls to the Lotus cloud are made one at a time: the poll loop and the
     // MQTT commands share one HttpClient whose token header can change.
     private readonly SemaphoreSlim _api = new(1, 1);
@@ -215,6 +218,15 @@ public class RunCommand : BaseCommand
     // lotus/<vin>/cmd/seat_heat_driver      0 | 1 | 2 | 3
     // lotus/<vin>/cmd/seat_heat_passenger   0 | 1 | 2 | 3
     // lotus/<vin>/cmd/climate               OFF | ON | 16-28 (target temperature)
+    // lotus/<vin>/cmd/charge_limit          50-100 (percent)
+    // lotus/<vin>/cmd/charging              START | STOP
+    // lotus/<vin>/cmd/battery_preheat       ON (the car stops by itself; it ignores a remote stop)
+    // lotus/<vin>/cmd/flash                 ON
+    // lotus/<vin>/cmd/horn                  ON
+    // lotus/<vin>/cmd/lock                  LOCK | UNLOCK  (only with --allow-access)
+    // lotus/<vin>/cmd/windows               OPEN | CLOSE   (only with --allow-access)
+    // lotus/<vin>/cmd/trunk                 OPEN           (only with --allow-access; the car only does it
+    //                                       while it is locked, and it ignores a remote close)
     // lotus/<vin>/cmd/raw                   full JSON body for remote-control/vehicle/telematics
     //                                       (timestamp, timeStamp and userId are filled in when missing);
     //                                       only with --experimental, because it can send anything
@@ -229,6 +241,8 @@ public class RunCommand : BaseCommand
     // Commands are sent one at a time, 15 seconds apart. A car that was asleep can lose
     // the command that woke it up: when the status still shows the old state after
     // 90 seconds, the command is sent once more (cmd_result then carries "again").
+    // Only climate, seat and steering wheel heating are sent again: a lock, window,
+    // trunk, horn, flash, charging or battery command never goes out twice by itself.
 
     private async Task OnMessageAsync(string topic, string payload, CancellationToken cancellationToken)
     {
@@ -282,13 +296,16 @@ public class RunCommand : BaseCommand
         try
         {
             var rawRefused = name == "raw" && !Experimental;
-            var body = rawRefused ? null : BuildCommand(name, payload);
+            var accessRefused = name is "lock" or "windows" or "trunk" && !AllowAccess;
+            var body = rawRefused || accessRefused ? null : BuildCommand(name, payload);
             if (body is null)
             {
                 result["success"] = false;
                 result["message"] = rawRefused
                     ? "raw commands are disabled - start with --experimental"
-                    : "unknown command or payload";
+                    : accessRefused
+                        ? "lock, windows and trunk are disabled - start with --allow-access"
+                        : "unknown command or payload";
             }
             else
             {
@@ -517,12 +534,41 @@ public class RunCommand : BaseCommand
                 var seat = name == "seat_heat_driver" ? "front-left" : "front-right";
                 return Rce2(level > 0 ? "start" : "stop", RunDuration, ("rce.level", level.ToString(CultureInfo.InvariantCulture)), ("rce.heat", seat));
             }
+            case "charge_limit":
+            {
+                // Sent in tenths of a percent.
+                if (!int.TryParse(payload, NumberStyles.None, CultureInfo.InvariantCulture, out var percent) || percent < 50 || percent > 100) return null;
+                return Service("rcs", "start", 6, ("soc", (percent * 10).ToString(CultureInfo.InvariantCulture)), ("operation", "4"), ("rcs.setting", "1"));
+            }
+            case "charging":
+                if (IsWord(payload, "START")) return Service("rcs", "start", 6, ("operation", "1"), ("rcs.restart", "1"));
+                return IsWord(payload, "STOP") ? Service("rcs", "stop", 6, ("operation", "0"), ("rcs.terminate", "1")) : null;
+            case "battery_preheat":
+                return IsWord(payload, "ON") ? Service("ZAN", "start", 6) : null;
+            case "flash":
+                return IsWord(payload, "ON") ? Service("RHL", "start", 0, ("rhl", "light-flash")) : null;
+            case "horn":
+                return IsWord(payload, "ON") ? Service("RHL", "start", 0, ("rhl", "horn")) : null;
+            // Exact words only: a stray ON or 1 must never open the car.
+            case "lock":
+                if (IsWord(payload, "LOCK")) return Service("RDL_2", "start", 6, ("door", "all"));
+                return IsWord(payload, "UNLOCK") ? Service("RDU_2", "start", 6, ("door", "all")) : null;
+            case "windows":
+                if (IsWord(payload, "OPEN")) return Service("RWS_2", "start", 0, ("target", "window"));
+                return IsWord(payload, "CLOSE") ? Service("RWS_2", "stop", 0, ("target", "window")) : null;
+            case "trunk":
+                return IsWord(payload, "OPEN") ? Service("RDU_2", "start", 6, ("target", "trunk")) : null;
             default:
                 return null;
         }
     }
 
+    private static bool IsWord(string payload, string word) => payload.Equals(word, StringComparison.OrdinalIgnoreCase);
+
     private static JsonObject Rce2(string command, int duration, params (string Key, string Value)[] parameters)
+        => Service("RCE_2", command, duration, parameters);
+
+    private static JsonObject Service(string serviceId, string command, int duration, params (string Key, string Value)[] parameters)
     {
         var list = new JsonArray();
         foreach (var (key, value) in parameters)
@@ -540,7 +586,7 @@ public class RunCommand : BaseCommand
                 ["occurs"] = 1,
                 ["recurrentOperation"] = false,
             },
-            ["serviceId"] = "RCE_2",
+            ["serviceId"] = serviceId,
             ["serviceParameters"] = list,
         };
     }
